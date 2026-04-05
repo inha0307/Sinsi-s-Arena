@@ -1,5 +1,6 @@
 // Matchmaking events
 const MATCH_FIND = 'match:find';
+const MATCH_FIND_WITH_BOT = 'match:find_with_bot';
 const MATCH_CANCEL = 'match:cancel';
 const MATCH_FOUND = 'match:found';
 const MATCH_QUEUE_UPDATE = 'match:queue_update';
@@ -31,7 +32,7 @@ const EMOTE_SEND = 'emote:send';
 const GAME_ERROR = 'game:error';
 
 module.exports = {
-  MATCH_FIND, MATCH_CANCEL, MATCH_FOUND, MATCH_QUEUE_UPDATE,
+  MATCH_FIND, MATCH_FIND_WITH_BOT, MATCH_CANCEL, MATCH_FOUND, MATCH_QUEUE_UPDATE,
   GAME_START, GAME_STATE, GAME_OVER, GAME_JOIN,
   TURN_START, TURN_END, KARMA_UPDATE,
   CARD_PLAY, CARD_EFFECT, CARD_DRAW,

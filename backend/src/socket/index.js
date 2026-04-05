@@ -8,8 +8,11 @@ const config = require('../config');
 const matchmaker = require('./matchmaker');
 const gameRoom = require('./gameRoom');
 
+const botLogic = require('../game/botLogic');
+
 const {
   MATCH_FIND,
+  MATCH_FIND_WITH_BOT,
   MATCH_CANCEL,
   MATCH_FOUND,
   MATCH_QUEUE_UPDATE,
@@ -105,6 +108,57 @@ function setupSocket(io) {
       } catch (err) {
         console.error('[Socket] match:find error', err);
         socket.emit(GAME_ERROR, { message: '매칭 중 오류가 발생했습니다.' });
+      }
+    });
+
+    // 봇과 바로 게임 시작 (실제 플레이어 1명 + 봇으로 playersPerRoom 채움)
+    socket.on(MATCH_FIND_WITH_BOT, async () => {
+      try {
+        // 기존 매칭 큐에서 제거
+        matchmaker.dequeue(socket.userId);
+
+        // 덱 로드 (normal match와 동일)
+        const userDeck = await prisma.deck.findFirst({
+          where: { user_id: socket.userId },
+          include: { deck_cards: { include: { card: true } } },
+        });
+
+        let deck = [];
+        if (userDeck) {
+          for (const dc of userDeck.deck_cards) {
+            for (let i = 0; i < dc.quantity; i++) {
+              deck.push(dc.card);
+            }
+          }
+        }
+        if (deck.length < 10) {
+          const defaultCards = await prisma.card.findMany({ take: 30 });
+          deck = [...defaultCards];
+        }
+        deck = deck.sort(() => Math.random() - 0.5);
+
+        const humanPlayer = {
+          socketId: socket.id,
+          userId: socket.userId,
+          username: socket.username,
+          deck,
+        };
+
+        // 나머지 슬롯을 봇으로 채움 (playersPerRoom - 1개)
+        const botCount = config.game.playersPerRoom - 1;
+        const bots = botLogic.createBots(botCount);
+        const players = [humanPlayer, ...bots];
+
+        const gameId = await gameRoom.createRoom(players);
+        await gameRoom.startRoom(gameId);
+
+        socket.emit(MATCH_FOUND, {
+          gameId,
+          players: players.map(x => ({ userId: x.userId, username: x.username, isBot: x.isBot || false })),
+        });
+      } catch (err) {
+        console.error('[Socket] match:find_with_bot error', err);
+        socket.emit(GAME_ERROR, { message: '봇 게임 시작 중 오류가 발생했습니다.' });
       }
     });
 

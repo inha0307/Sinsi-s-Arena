@@ -17,7 +17,6 @@ const {
   CARD_PLAY,
   CARD_EFFECT,
   PLAYER_ELIMINATED,
-  KARMA_UPDATE,
   GAME_ERROR,
   TURN_END,
 } = require('../../../shared/constants/events');
@@ -37,13 +36,14 @@ class GameRoomManager {
   async createRoom(players) {
     const gameId = randomUUID();
 
-    // DB에 게임 세션 생성
+    // 실제 플레이어만 DB에 기록 (봇 제외)
+    const humanPlayers = players.filter(p => !p.isBot);
     const dbSession = await prisma.game.create({
       data: {
         participants: {
-          create: players.map(p => ({
+          create: humanPlayers.map(p => ({
             user_id: p.userId,
-            deck_id: p.deckId || 1, // 기본값 (실제론 매칭 시 deckId 전달 필요)
+            deck_id: p.deckId || 1,
           })),
         },
       },
@@ -66,14 +66,16 @@ class GameRoomManager {
     const { state } = room;
     const turnResult = state.start();
 
-    // 모든 플레이어를 소켓 룸에 참여
+    // 실제 플레이어만 소켓 룸에 참여
     for (const player of state.players) {
+      if (player.isBot) continue;
       const socket = this.io.sockets.sockets.get(player.socketId);
       if (socket) socket.join(gameId);
     }
 
-    // 게임 시작 이벤트 전송 (각자에게 private state)
+    // 게임 시작 이벤트 전송 (각 실제 플레이어에게 private state)
     for (const player of state.players) {
+      if (player.isBot) continue;
       const socket = this.io.sockets.sockets.get(player.socketId);
       if (socket) {
         socket.emit(GAME_START, state.toPrivateState(player.userId));
@@ -82,6 +84,11 @@ class GameRoomManager {
 
     // 첫 턴 시작
     this._broadcastTurnStart(gameId, turnResult);
+
+    // 첫 턴이 봇이면 즉시 실행
+    if (state.getCurrentPlayer()?.isBot) {
+      await this._executeBotTurn(gameId);
+    }
   }
 
   _broadcastTurnStart(gameId, turnResult) {
@@ -90,11 +97,11 @@ class GameRoomManager {
       karmaTargetUserId: turnResult.karmaTargetUserId,
     });
 
-    // 현재 플레이어에게 드로우한 카드 전송
+    // 현재 플레이어가 실제 사람인 경우에만 드로우 카드 전송
     const room = this.rooms.get(gameId);
     if (!room) return;
     const currentPlayer = room.state.getPlayer(turnResult.currentTurnUserId);
-    if (currentPlayer) {
+    if (currentPlayer && !currentPlayer.isBot) {
       const socket = this.io.sockets.sockets.get(currentPlayer.socketId);
       if (socket) {
         socket.emit(CARD_PLAY, { drawnCards: turnResult.drawnCards });
@@ -156,7 +163,52 @@ class GameRoomManager {
     this.io.to(gameId).emit(GAME_STATE, state.toPublicState());
     this._broadcastTurnStart(gameId, turnResult);
 
-    // TODO: 봇 턴 처리
+    // 다음 플레이어가 봇이면 봇 턴 자동 실행
+    if (state.getCurrentPlayer()?.isBot) {
+      await this._executeBotTurn(gameId);
+    }
+  }
+
+  /**
+   * 봇 턴 실행 — 카드 플레이 후 자동으로 턴 종료
+   */
+  async _executeBotTurn(gameId) {
+    const room = this.rooms.get(gameId);
+    if (!room) return;
+
+    const { state } = room;
+    const bot = state.getCurrentPlayer();
+    if (!bot?.isBot) return;
+
+    let gameEnded = false;
+
+    await botLogic.executeTurn(state, bot.userId, async (actionResult) => {
+      if (gameEnded) return;
+
+      // 카드 효과 브로드캐스트
+      this.io.to(gameId).emit(CARD_EFFECT, {
+        ...actionResult.result,
+        gameState: state.toPublicState(),
+      });
+
+      // 탈락자 처리
+      for (const elim of actionResult.eliminated) {
+        this.io.to(gameId).emit(PLAYER_ELIMINATED, {
+          userId: elim.userId,
+          username: elim.username,
+        });
+
+        if (elim.gameOver) {
+          gameEnded = true;
+          await this._handleGameOver(gameId, elim.gameOver);
+          return;
+        }
+      }
+    });
+
+    if (!gameEnded && state.status === 'in_progress') {
+      await this.handleTurnEnd(gameId, bot.userId);
+    }
   }
 
   async _handleGameOver(gameId, gameOverData) {
@@ -165,29 +217,28 @@ class GameRoomManager {
 
     const { state, dbSessionId } = room;
 
-    // DB 업데이트
+    // 실제 플레이어 순위만 DB 업데이트 (봇 제외)
     await prisma.$transaction(async tx => {
-      // 게임 종료 시간 기록
       await tx.game.update({
         where: { game_id: dbSessionId },
         data: { end_time: new Date() },
       });
 
       for (const standing of gameOverData.standings) {
+        const player = state.getPlayer(standing.userId);
+        if (player?.isBot) continue; // 봇은 DB 처리 건너뜀
+
         const isWinner = standing.userId === gameOverData.winner.userId;
         const scoreEarned = isWinner ? config.game.rankingPointsPerWin : 0;
 
-        // 게임 참여 내역 업데이트
         await tx.game_Participant.updateMany({
           where: { game_id: dbSessionId, user_id: standing.userId },
           data: { is_winner: isWinner, score_earned: scoreEarned },
         });
 
-        // 랭킹 업데이트 (score, total_games, win_rate)
         const ranking = await tx.ranking.findUnique({ where: { user_id: standing.userId } });
         if (ranking) {
           const newTotal = ranking.total_games + 1;
-          // 승리 게임 수 역산 (score 기반)
           const prevWins = Math.round((Number(ranking.win_rate) / 100) * ranking.total_games);
           const newWins = prevWins + (isWinner ? 1 : 0);
           const newWinRate = parseFloat(((newWins / newTotal) * 100).toFixed(2));

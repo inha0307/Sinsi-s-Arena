@@ -16,7 +16,7 @@ class GameState {
     this.karmaTargetUserId = null;
     this.winner = null;
 
-    // players: [{ userId, username, deck: CardData[], socketId }]
+    // players: [{ userId, username, deck: CardData[], socketId, isBot? }]
     this.players = players.map(p => ({
       userId: p.userId,
       username: p.username,
@@ -26,6 +26,7 @@ class GameState {
       deck: [...p.deck],
       isEliminated: false,
       socketId: p.socketId,
+      isBot: p.isBot || false,
     }));
   }
 

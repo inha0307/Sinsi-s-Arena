@@ -1,5 +1,6 @@
 // Matchmaking events
 export const MATCH_FIND = 'match:find';
+export const MATCH_FIND_WITH_BOT = 'match:find_with_bot';
 export const MATCH_CANCEL = 'match:cancel';
 export const MATCH_FOUND = 'match:found';
 export const MATCH_QUEUE_UPDATE = 'match:queue_update';
