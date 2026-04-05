@@ -1,0 +1,225 @@
+/**
+ * 게임 룸 관리 - 진행 중인 게임 인스턴스 관리
+ */
+
+const { randomUUID } = require('crypto');
+const GameState = require('../game/gameState');
+const engine = require('../game/engine');
+const botLogic = require('../game/botLogic');
+const { PrismaClient } = require('@prisma/client');
+const config = require('../config');
+
+const {
+  GAME_START,
+  GAME_STATE,
+  GAME_OVER,
+  TURN_START,
+  CARD_PLAY,
+  CARD_EFFECT,
+  PLAYER_ELIMINATED,
+  KARMA_UPDATE,
+  GAME_ERROR,
+  TURN_END,
+} = require('../../../shared/constants/events');
+
+const prisma = new PrismaClient();
+
+class GameRoomManager {
+  constructor() {
+    this.rooms = new Map(); // gameId -> { state: GameState, io, dbSessionId }
+    this.playerToRoom = new Map(); // userId -> gameId
+  }
+
+  setIO(io) {
+    this.io = io;
+  }
+
+  async createRoom(players) {
+    const gameId = randomUUID();
+
+    // DB에 게임 세션 생성
+    const dbSession = await prisma.game.create({
+      data: {
+        participants: {
+          create: players.map(p => ({
+            user_id: p.userId,
+            deck_id: p.deckId || 1, // 기본값 (실제론 매칭 시 deckId 전달 필요)
+          })),
+        },
+      },
+    });
+
+    const gameState = new GameState(gameId, players);
+    this.rooms.set(gameId, { state: gameState, dbSessionId: dbSession.id });
+
+    for (const p of players) {
+      this.playerToRoom.set(p.userId, gameId);
+    }
+
+    return gameId;
+  }
+
+  async startRoom(gameId) {
+    const room = this.rooms.get(gameId);
+    if (!room) return;
+
+    const { state } = room;
+    const turnResult = state.start();
+
+    // 모든 플레이어를 소켓 룸에 참여
+    for (const player of state.players) {
+      const socket = this.io.sockets.sockets.get(player.socketId);
+      if (socket) socket.join(gameId);
+    }
+
+    // 게임 시작 이벤트 전송 (각자에게 private state)
+    for (const player of state.players) {
+      const socket = this.io.sockets.sockets.get(player.socketId);
+      if (socket) {
+        socket.emit(GAME_START, state.toPrivateState(player.userId));
+      }
+    }
+
+    // 첫 턴 시작
+    this._broadcastTurnStart(gameId, turnResult);
+  }
+
+  _broadcastTurnStart(gameId, turnResult) {
+    this.io.to(gameId).emit(TURN_START, {
+      currentTurnUserId: turnResult.currentTurnUserId,
+      karmaTargetUserId: turnResult.karmaTargetUserId,
+    });
+
+    // 현재 플레이어에게 드로우한 카드 전송
+    const room = this.rooms.get(gameId);
+    if (!room) return;
+    const currentPlayer = room.state.getPlayer(turnResult.currentTurnUserId);
+    if (currentPlayer) {
+      const socket = this.io.sockets.sockets.get(currentPlayer.socketId);
+      if (socket) {
+        socket.emit(CARD_PLAY, { drawnCards: turnResult.drawnCards });
+      }
+    }
+  }
+
+  async handleCardPlay(gameId, actingUserId, cardId, targetUserId) {
+    const room = this.rooms.get(gameId);
+    if (!room) return { error: '게임 룸을 찾을 수 없습니다.' };
+
+    const { state } = room;
+
+    if (state.status !== 'in_progress') {
+      return { error: '진행 중인 게임이 아닙니다.' };
+    }
+
+    const result = engine.playCard(state, actingUserId, cardId, targetUserId);
+    if (!result.success) {
+      return { error: result.error };
+    }
+
+    // 카드 효과 브로드캐스트
+    this.io.to(gameId).emit(CARD_EFFECT, {
+      ...result.result,
+      gameState: state.toPublicState(),
+    });
+
+    // 탈락자 처리
+    for (const elim of result.eliminated) {
+      this.io.to(gameId).emit(PLAYER_ELIMINATED, {
+        userId: elim.userId,
+        username: elim.username,
+      });
+
+      if (elim.gameOver) {
+        await this._handleGameOver(gameId, elim.gameOver);
+        return { success: true };
+      }
+    }
+
+    return { success: true };
+  }
+
+  async handleTurnEnd(gameId, userId) {
+    const room = this.rooms.get(gameId);
+    if (!room) return;
+
+    const { state } = room;
+    if (state.getCurrentPlayer()?.userId !== userId) return;
+
+    const { turnResult, gameOver } = state.endTurn();
+
+    if (gameOver) {
+      await this._handleGameOver(gameId, gameOver);
+      return;
+    }
+
+    this.io.to(gameId).emit(GAME_STATE, state.toPublicState());
+    this._broadcastTurnStart(gameId, turnResult);
+
+    // TODO: 봇 턴 처리
+  }
+
+  async _handleGameOver(gameId, gameOverData) {
+    const room = this.rooms.get(gameId);
+    if (!room) return;
+
+    const { state, dbSessionId } = room;
+
+    // DB 업데이트
+    await prisma.$transaction(async tx => {
+      // 게임 종료 시간 기록
+      await tx.game.update({
+        where: { game_id: dbSessionId },
+        data: { end_time: new Date() },
+      });
+
+      for (const standing of gameOverData.standings) {
+        const isWinner = standing.userId === gameOverData.winner.userId;
+        const scoreEarned = isWinner ? config.game.rankingPointsPerWin : 0;
+
+        // 게임 참여 내역 업데이트
+        await tx.game_Participant.updateMany({
+          where: { game_id: dbSessionId, user_id: standing.userId },
+          data: { is_winner: isWinner, score_earned: scoreEarned },
+        });
+
+        // 랭킹 업데이트 (score, total_games, win_rate)
+        const ranking = await tx.ranking.findUnique({ where: { user_id: standing.userId } });
+        if (ranking) {
+          const newTotal = ranking.total_games + 1;
+          // 승리 게임 수 역산 (score 기반)
+          const prevWins = Math.round((Number(ranking.win_rate) / 100) * ranking.total_games);
+          const newWins = prevWins + (isWinner ? 1 : 0);
+          const newWinRate = parseFloat(((newWins / newTotal) * 100).toFixed(2));
+
+          await tx.ranking.update({
+            where: { user_id: standing.userId },
+            data: {
+              score: { increment: scoreEarned },
+              total_games: { increment: 1 },
+              win_rate: newWinRate,
+            },
+          });
+        }
+      }
+    });
+
+    this.io.to(gameId).emit(GAME_OVER, gameOverData);
+
+    // 룸 정리
+    for (const player of state.players) {
+      this.playerToRoom.delete(player.userId);
+    }
+    this.rooms.delete(gameId);
+  }
+
+  getGameIdByUser(userId) {
+    return this.playerToRoom.get(userId);
+  }
+
+  getRoom(gameId) {
+    return this.rooms.get(gameId);
+  }
+}
+
+module.exports = new GameRoomManager();

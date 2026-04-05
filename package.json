@@ -1,0 +1,11 @@
+{
+  "name": "card-game",
+  "private": true,
+  "workspaces": ["frontend", "backend", "shared"],
+  "scripts": {
+    "dev:backend": "yarn workspace backend dev",
+    "dev:frontend": "yarn workspace frontend dev",
+    "prisma:migrate": "yarn workspace backend prisma:migrate",
+    "prisma:generate": "yarn workspace backend prisma:generate"
+  }
+}

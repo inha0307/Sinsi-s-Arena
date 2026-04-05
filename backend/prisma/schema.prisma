@@ -1,0 +1,104 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  user_id        Int      @id @default(autoincrement())
+  email          String   @unique @db.VarChar(100)
+  password       String   @db.VarChar(255)
+  signup_date    DateTime @default(now())
+  first_name     String   @db.VarChar(50)
+  last_name      String   @db.VarChar(50)
+  recommender_id Int?
+
+  recommender  User?  @relation("Referral", fields: [recommender_id], references: [user_id], onDelete: SetNull)
+  referrals    User[] @relation("Referral")
+
+  ranking      Ranking?
+  decks        Deck[]
+  participants Game_Participant[]
+  purchases    Transaction[]      @relation("Purchaser")
+  sales        Transaction[]      @relation("Seller")
+}
+
+model Ranking {
+  user_id     Int     @id
+  score       Int     @default(0)
+  total_games Int     @default(0)
+  win_rate    Decimal @default(0.00) @db.Decimal(5, 2)
+
+  user User @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+}
+
+model Card {
+  card_id     String @id @db.VarChar(10)
+  name        String @db.VarChar(100)
+  type        String @db.VarChar(20)
+  attribute   String @db.VarChar(50)
+  power       Int    @default(0)
+  effect_desc String @db.Text
+
+  deck_cards   Deck_Card[]
+  transactions Transaction[]
+}
+
+model Deck {
+  deck_id Int    @id @default(autoincrement())
+  user_id Int
+  name    String @db.VarChar(50)
+
+  user         User               @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  deck_cards   Deck_Card[]
+  participants Game_Participant[]
+}
+
+model Deck_Card {
+  deck_id  Int
+  card_id  String @db.VarChar(10)
+  quantity Int    @default(1)
+
+  deck Deck @relation(fields: [deck_id], references: [deck_id], onDelete: Cascade)
+  card Card @relation(fields: [card_id], references: [card_id], onDelete: Cascade)
+
+  @@id([deck_id, card_id])
+}
+
+model Game {
+  game_id    Int       @id @default(autoincrement())
+  start_time DateTime  @default(now())
+  end_time   DateTime?
+
+  participants Game_Participant[]
+}
+
+model Game_Participant {
+  game_id      Int
+  user_id      Int
+  deck_id      Int
+  is_winner    Boolean @default(false)
+  score_earned Int     @default(0)
+
+  game Game @relation(fields: [game_id], references: [game_id], onDelete: Cascade)
+  user User @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  deck Deck @relation(fields: [deck_id], references: [deck_id])
+
+  @@id([game_id, user_id])
+}
+
+model Transaction {
+  transaction_id     Int      @id @default(autoincrement())
+  transaction_date   DateTime @default(now())
+  purchaser_id       Int
+  seller_id          Int
+  price              Int
+  transacted_card_id String   @db.VarChar(10)
+
+  purchaser User @relation("Purchaser", fields: [purchaser_id], references: [user_id])
+  seller    User @relation("Seller", fields: [seller_id], references: [user_id])
+  card      Card @relation(fields: [transacted_card_id], references: [card_id])
+}
